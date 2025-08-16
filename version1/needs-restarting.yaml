@@ -1,0 +1,79 @@
+---
+- name: Check if reboot is required after Fedora system upgrade
+  hosts: all
+  become: yes  # Requires root privileges for dnf and file access
+  vars:
+    reboot_required_file: /var/run/reboot-required
+    reboot_required: false
+  tasks:
+    - name: Ensure lsof is installed
+      ansible.builtin.dnf:
+        name: lsof
+        state: present
+      register: lsof_install
+      failed_when: lsof_install.rc != 0
+
+    - name: Update all packages using dnf
+      ansible.builtin.dnf:
+        name: '*'
+        state: latest
+        update_cache: yes
+      register: dnf_update
+      failed_when: dnf_update.rc != 0 and dnf_update.rc != 100  # Allow rc=100 for no updates
+
+    - name: Check if /var/run/reboot-required exists
+      ansible.builtin.stat:
+        path: "{{ reboot_required_file }}"
+      register: reboot_required_stat
+      when: dnf_update.changed
+
+    - name: Set reboot_required if /var/run/reboot-required exists
+      ansible.builtin.set_fact:
+        reboot_required: "{{ reboot_required or reboot_required_stat.stat.exists }}"
+      when: dnf_update.changed and reboot_required_stat.stat.exists
+
+    - name: Check for processes using deleted libraries
+      ansible.builtin.command:
+        cmd: lsof / 2>/dev/null | grep -i 'DEL.*lib' || true
+      register: lsof_result
+      changed_when: false
+      failed_when: false
+      when: dnf_update.changed
+
+    - name: Set reboot_required if deleted libraries are in use
+      ansible.builtin.set_fact:
+        reboot_required: "{{ reboot_required or (lsof_result.stdout | length > 0) }}"
+      when: dnf_update.changed and lsof_result.stdout | length > 0
+
+    - name: Check for pending kernel updates
+      ansible.builtin.command:
+        cmd: rpm -q kernel --last | head -n1 | grep -v "$(uname -r)" || true
+      register: kernel_check
+      changed_when: false
+      failed_when: false
+      when: dnf_update.changed
+
+    - name: Set reboot_required if kernel update is pending
+      ansible.builtin.set_fact:
+        reboot_required: "{{ reboot_required or (kernel_check.stdout | length > 0) }}"
+      when: dnf_update.changed and kernel_check.stdout | length > 0
+
+    - name: Display reboot requirement status
+      ansible.builtin.debug:
+        msg: >-
+          Reboot is {{ 'required' if reboot_required else 'not required' }}.
+          {% if reboot_required_stat.stat.exists %}
+          /var/run/reboot-required exists.
+          {% endif %}
+          {% if lsof_result.stdout | length > 0 %}
+          Processes using deleted libraries detected: {{ lsof_result.stdout_lines | join(', ') }}.
+          {% endif %}
+          {% if kernel_check.stdout | length > 0 %}
+          Pending kernel update detected: {{ kernel_check.stdout }}.
+          {% endif %}
+      when: dnf_update.changed
+
+    - name: Display no action message if no updates were applied
+      ansible.builtin.debug:
+        msg: "No updates were applied, so no reboot check is necessary."
+      when: not dnf_update.changed
