@@ -1,12 +1,46 @@
-- name: Check if reboot is required (Fedora/RHEL)
-  command: needs-restarting -r
-  register: needs_restarting
-  changed_when: false
-  failed_when: needs_restarting.rc not in [0,1,2]
+---
+- name: Check if reboot is required (Fedora)
+  hosts: all
+  tasks:
+    - name: Ensure yum-utils is installed
+      ansible.builtin.dnf:
+        name: yum-utils
+        state: present
+      become: true  # Requires root to install packages
+      register: dnf_result
+      retries: 3
+      delay: 5
+      until: dnf_result is success
 
-- name: Set reboot_required fact
-  set_fact:
-    reboot_required: "{{ needs_restarting.rc == 1 }}"
+    - name: Verify needs-restarting command exists
+      ansible.builtin.command: which needs-restarting
+      register: cmd_check
+      changed_when: false
+      failed_when: cmd_check.rc != 0
+      ignore_errors: true  # Continue if command is missing
 
-- debug:
-    msg: "Reboot is {{ 'required' if reboot_required else 'not required' }}"
+    - name: Run needs-restarting to check reboot requirement
+      ansible.builtin.command: needs-restarting -r
+      register: needs_restarting
+      become: true  # Requires root privileges
+      changed_when: false
+      failed_when: needs_restarting.rc not in [0, 1, 2]
+      when: cmd_check.rc == 0
+      retries: 2  # Retry on transient failures
+      delay: 3    # Wait 3 seconds between retries
+      until: needs_restarting.rc in [0, 1, 2]
+
+    - name: Set reboot_required fact
+      ansible.builtin.set_fact:
+        reboot_required: "{{ needs_restarting.rc == 1 }}"
+      when: cmd_check.rc == 0
+
+    - name: Display reboot requirement
+      ansible.builtin.debug:
+        msg: "System reboot is {{ 'required' if reboot_required else 'not required' }}"
+      when: cmd_check.rc == 0
+
+    - name: Warn if needs-restarting is missing
+      ansible.builtin.debug:
+        msg: "Warning: needs-restarting command not found, check yum-utils installation"
+      when: cmd_check.rc != 0
